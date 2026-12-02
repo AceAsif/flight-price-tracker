@@ -11,6 +11,9 @@ jobs:
   poll-prices:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write  # for the keepalive step below
 
     steps:
       - name: Checkout repository
@@ -30,3 +33,11 @@ jobs:
           TRAVELPAYOUTS_TOKEN: ${{ secrets.TRAVELPAYOUTS_TOKEN }}
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         run: python track_prices.py
+
+      # Re-enabling via the API counts as activity, so GitHub never auto-disables
+      # this schedule after 60 days without commits.
+      - name: Keep workflow alive
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/track-prices.yml/enable"
