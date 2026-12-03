@@ -2,9 +2,9 @@ name: Track Flight Prices
 
 on:
   schedule:
-    # Every hour, on the hour (UTC). Actual run time can lag a few minutes;
+    # Every hour at :17 UTC (off the busy top of the hour). Actual run time can lag a few minutes;
     # the script logs its own timestamp so analysis is unaffected.
-    - cron: "0 * * * *"
+    - cron: "17 * * * *"
   workflow_dispatch: {}  # allows manual runs for testing
 
 jobs:
@@ -17,10 +17,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip

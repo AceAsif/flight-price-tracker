@@ -43,8 +43,7 @@ ROUTES = [
 # and stamp every record with this value. Convert to AUD at analysis time if
 # you want AUD figures. Pattern analysis (hour/day) is unaffected either way,
 # since the currency is consistent across all polls.
-CURRENCY_REQUESTED = "usd"
-CURRENCY = CURRENCY_REQUESTED  # used in the request params
+CURRENCY = "usd"
 API_BASE = "https://api.travelpayouts.com"
 
 # How many of the cheapest cached entries to keep per poll
@@ -66,33 +65,39 @@ RATE_LIMIT_CODES = {420, 429}
 def _get_with_retry(url: str, token: str, params: dict) -> dict:
     """GET a Data API endpoint with retry/backoff on rate-limit responses.
 
-    Travelpayouts returns 420/429 when requests arrive too fast. We honour the
-    Retry-After header if present, otherwise back off exponentially with jitter.
-    Raises on non-rate-limit HTTP errors and after exhausting retries.
+    Retries 420/429 (honouring Retry-After), 5xx, connection errors and
+    timeouts with exponential backoff + jitter. Other 4xx raise at once.
+    Raises the last error after MAX_RETRIES attempts.
     """
     last_exc = None
     for attempt in range(MAX_RETRIES):
-        resp = requests.get(url, headers={"X-Access-Token": token},
-                            params=params, timeout=60)
-        if resp.status_code in RATE_LIMIT_CODES:
-            # Prefer server-suggested wait; else exponential backoff + jitter
-            retry_after = resp.headers.get("Retry-After")
-            if retry_after and retry_after.isdigit():
-                wait = int(retry_after)
+        wait = RETRY_BACKOFF_BASE * (2 ** attempt) + random.uniform(0, 2)
+        try:
+            resp = requests.get(url, headers={"X-Access-Token": token},
+                                params=params, timeout=60)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            reason, last_exc = type(exc).__name__, exc
+        else:
+            if resp.status_code in RATE_LIMIT_CODES:
+                # Prefer the server-suggested wait when given
+                retry_after = resp.headers.get("Retry-After")
+                if retry_after and retry_after.isdigit():
+                    wait = int(retry_after)
+                reason = f"rate-limited ({resp.status_code})"
+            elif resp.status_code >= 500:
+                reason = f"server error ({resp.status_code})"
             else:
-                wait = RETRY_BACKOFF_BASE * (2 ** attempt) + random.uniform(0, 2)
-            print(f"    rate-limited ({resp.status_code}); "
-                  f"retry {attempt + 1}/{MAX_RETRIES} in {wait:.0f}s", file=sys.stderr)
-            last_exc = requests.HTTPError(f"{resp.status_code} rate limited")
+                resp.raise_for_status()  # other 4xx: fail now, no retry
+                payload = resp.json()
+                if not payload.get("success", False):
+                    raise RuntimeError(f"API reported failure: {payload}")
+                return payload
+            last_exc = requests.HTTPError(reason, response=resp)
+        if attempt < MAX_RETRIES - 1:
+            print(f"    {reason}; retry {attempt + 1}/{MAX_RETRIES - 1} "
+                  f"in {wait:.0f}s", file=sys.stderr)
             time.sleep(wait)
-            continue
-        resp.raise_for_status()
-        payload = resp.json()
-        if not payload.get("success", False):
-            raise RuntimeError(f"API reported failure: {payload}")
-        return payload
-    # Exhausted retries
-    raise last_exc if last_exc else RuntimeError("request failed")
+    raise last_exc
 
 
 def fetch_latest_prices(token: str, origin: str, destination: str) -> list[dict]:
@@ -148,7 +153,7 @@ def _is_suspect(entry: dict) -> bool:
     gate = (entry.get("gate") or "").strip()
     distance = entry.get("distance") or 0
     found_at = entry.get("found_at") or ""
-    midnight = found_at.endswith("T00:00:00") or found_at.endswith("00:00:00Z")
+    midnight = "T00:00:00" in found_at  # covers no suffix, Z and +00:00
     return gate == "" and distance == 0 and midnight
 
 
@@ -177,7 +182,7 @@ def parse_latest(entries) -> list[dict]:
             continue
         parsed.append({
             "price": e.get("value"),
-            "currency": CURRENCY_REQUESTED,  # what we asked for; see note below
+            "currency": CURRENCY,  # what we asked for; see NOTE ON CURRENCY
             "departure_date": e.get("depart_date"),
             "found_at": e.get("found_at"),  # when this price was observed
             "trip_class": e.get("trip_class"),
@@ -194,6 +199,8 @@ def parse_latest(entries) -> list[dict]:
 
 def parse_for_dates(entries: list[dict]) -> list[dict]:
     """Normalise v3 prices_for_dates records."""
+    if not isinstance(entries, list):
+        return []
     parsed = []
     for e in entries:
         parsed.append({
@@ -240,7 +247,7 @@ def write_snapshot(db, route: dict, latest: list[dict], for_dates: list[dict],
     doc = {
         "origin": route["origin"],
         "destination": route["destination"],
-        "currency": CURRENCY_REQUESTED,
+        "currency": CURRENCY,
         # Actual call time, not the scheduled cron time (Actions can lag)
         "polled_at": polled_at,
         "polled_hour_utc": polled_at.hour,
@@ -281,7 +288,7 @@ def main():
             for_dates = parse_for_dates(fetch_prices_for_dates(token, **route))
             cheapest, genuine_n, suspect_n = write_snapshot(
                 db, route, latest, for_dates, polled_at)
-            print(f"[OK] {label}: cheapest {cheapest} {CURRENCY_REQUESTED.upper()} "
+            print(f"[OK] {label}: cheapest {cheapest} {CURRENCY.upper()} "
                   f"({genuine_n} genuine, {suspect_n} suspect, "
                   f"{len(for_dates)} date entries)")
         except Exception as exc:  # log and continue with other routes
